@@ -3,6 +3,13 @@
 Talk to a Jiabaida Battery Management System over RS485. Tested with an ESP32 and a JBD-SP04S010A. Might also work with UART.
 
 * See more on JBD commands and wiring in include/jbdbms.h
+* `getSettings()` reads the protection thresholds, delays and capacity table from the BMS EEPROM
+  (cell/pack under and over voltage with release levels, current and temperature limits, balancer).
+  The BMS only answers in "factory mode", so the call enters it, reads about 40 registers (a few
+  seconds) and leaves it again without saving. There is no write function on purpose. The BMS may not
+  protect the pack while in factory mode: call it on request, not periodically. Register map from
+  https://gitlab.com/bms-tools/bms-tools (MIT). Tested against a simulated BMS only (test/host), not yet on hardware.
+* `execute()` takes the size of the result buffer; a longer reply is dropped, never written past it.
 * See usage in examples/ directory
     * Hello: print battery voltage to demonstrate JbdBms usage
     * Test: uses all functions and prints results to check functionality

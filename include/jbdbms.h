@@ -73,6 +73,9 @@ public:
     typedef enum mosfet { MOSFET_NONE, MOSFET_CHARGE, MOSFET_DISCHARGE, MOSFET_BOTH } mosfet_t;
 
     typedef enum cmd {
+        FACTORY = 0,        // write 0x5678 to enter factory mode
+        EXIT_FACTORY = 1,   // write 0x0000 to leave it without saving (0x2828 would save)
+        PASSWORD = 6,       // write 6 (length) + 6 password bytes before entering, if a password is set
         STATUS = 3,
         CELLS,
         HARDWARE,
@@ -114,6 +117,58 @@ public:
         char id[32];  // max 31 chars + EOS (not sent)
     } Hardware_t;
 
+    // Settings stored in the BMS EEPROM (read only, see getSettings()). Registers as documented by
+    // https://gitlab.com/bms-tools/bms-tools (JBD_REGISTER_MAP.md), not by Jiabaida itself.
+    // Raw device units, so nothing is lost: 10 mV for pack voltages, mV for cell voltages,
+    // 10 mA for currents, 0.1 K for temperatures (2731 = 0 °C), seconds for delays.
+    typedef struct Settings {
+        uint16_t designCapacity;    // 0x10 in 10 mAh
+        uint16_t cycleCapacity;     // 0x11 in 10 mAh
+        uint16_t cellVoltage100;    // 0x12 mV at 100 % (state of charge estimate)
+        uint16_t cellVoltage80;     // 0x32
+        uint16_t cellVoltage60;     // 0x33
+        uint16_t cellVoltage40;     // 0x34
+        uint16_t cellVoltage20;     // 0x35
+        uint16_t cellVoltage0;      // 0x13 mV at 0 %
+        uint16_t selfDischarge;     // 0x14 in 0.1 %
+        uint16_t packOvp;           // 0x20 pack over voltage protection, 10 mV
+        uint16_t packOvpRelease;    // 0x21
+        uint16_t packUvp;           // 0x22 pack under voltage protection, 10 mV
+        uint16_t packUvpRelease;    // 0x23
+        uint16_t cellOvp;           // 0x24 cell over voltage protection, mV
+        uint16_t cellOvpRelease;    // 0x25
+        uint16_t cellUvp;           // 0x26 cell under voltage protection, mV
+        uint16_t cellUvpRelease;    // 0x27
+        uint16_t cellOvpHigh;       // 0x36 second (higher) cell over voltage level, mV
+        uint16_t cellUvpHigh;       // 0x37 second (lower) cell under voltage level, mV
+        uint8_t  cellUvpDelay;      // 0x3d byte 0 (seconds, see register map)
+        uint8_t  cellOvpDelay;      // 0x3d byte 1
+        uint8_t  packUvpDelay;      // 0x3c byte 0
+        uint8_t  packOvpDelay;      // 0x3c byte 1
+        uint8_t  highDelays;        // 0x39 byte 0: bits 7:6 cell uvp high, bits 5:4 cell ovp high delay code
+        uint8_t  shortCircuitRelease;  // 0x39 byte 1 in seconds
+        int16_t  chargeOcp;         // 0x28 charge over current, 10 mA
+        int16_t  dischargeOcp;      // 0x29 discharge over current, 10 mA (negative)
+        uint8_t  chargeOcpDelay;    // 0x3e byte 0
+        uint8_t  chargeOcpRelease;  // 0x3e byte 1
+        uint8_t  dischargeOcpDelay; // 0x3f byte 0
+        uint8_t  dischargeOcpRelease;  // 0x3f byte 1
+        uint16_t chargeOvertemp;    // 0x18 0.1 K
+        uint16_t chargeOvertempRelease;     // 0x19
+        uint16_t chargeUndertemp;   // 0x1a
+        uint16_t chargeUndertempRelease;    // 0x1b
+        uint16_t dischargeOvertemp; // 0x1c
+        uint16_t dischargeOvertempRelease;  // 0x1d
+        uint16_t dischargeUndertemp;        // 0x1e
+        uint16_t dischargeUndertempRelease; // 0x1f
+        uint16_t balanceStart;      // 0x2a mV
+        uint16_t balanceWindow;     // 0x2b mV
+        uint16_t shuntResistance;   // 0x2c in 0.1 mOhm
+        uint16_t functionConfig;    // 0x2d bit 2 balancer, bit 3 balance while charging
+        uint16_t ntcConfig;         // 0x2e bit n: NTC n+1 enabled
+        uint16_t cells;             // 0x2f
+    } Settings_t;
+
 
 
     // Basic methods
@@ -127,8 +182,10 @@ public:
     void begin( int dir_pin = -1 );
 
     // Send header and command then receive header and result (not including crc)
+    // resultSize is the capacity of result: a longer reply is read and dropped (never written
+    // beyond result) and execute() returns false. The default is the longest reply the device sends.
     // Return true if header and command are written and result and header are read successfully
-    bool execute( request_header_t &header, uint8_t *command, uint8_t *result );
+    bool execute( request_header_t &header, uint8_t *command, uint8_t *result, size_t resultSize = 64 );
 
 
     // Commands. Return true if execute() was successful
@@ -138,6 +195,20 @@ public:
     bool getHardware( Hardware_t &data );
 
     bool setMosfetStatus( mosfet_t status );
+
+
+    // Settings. The BMS only answers register reads of its EEPROM settings in "factory mode".
+    // getSettings() enters it, reads all registers and leaves it again, without saving anything:
+    // there is deliberately no way to write settings here. It takes a few seconds, and the
+    // protection of the BMS while in factory mode is not documented, so call it on request only,
+    // not periodically. password: 6 bytes, only needed if one was set in the BMS (default: none).
+    // Return true if all registers were read.
+
+    bool enterFactory( const uint8_t *password = NULL );
+    bool exitFactory();                      // leave factory mode without saving
+    bool inFactory() const { return _factory; }
+    bool readRegister( uint8_t reg, uint8_t *data, size_t size, size_t *length = NULL );  // factory mode only
+    bool getSettings( Settings_t &data, const uint8_t *password = NULL );
 
 
     // Static helper functions
@@ -176,6 +247,8 @@ private:
     uint32_t _prev_local;
     uint32_t *_prev;
     int _dir_pin;
+    bool _factory = false;
+    uint8_t _length = 0;  // data length of the last reply (max 64)
 };
 
 #endif
