@@ -1,6 +1,10 @@
 #include <jbdbms.h>
 
 
+// Longest data block the device sends: 32 cell voltages of 2 bytes each
+static const uint8_t maxData = 64;
+
+
 // Debug
 
 static void hex( const char *label, const uint8_t *data, size_t length ) {
@@ -60,7 +64,7 @@ bool JbdBms::execute( request_header_t &header, uint8_t *command, uint8_t *resul
     if( rc ) {
         response_header_t header = {0};
         rc = (_serial.readBytes((uint8_t *)&header, sizeof(header)) == sizeof(header))
-          && (header.start == 0xdd && header.length <= 64)
+          && (header.start == 0xdd && header.length <= maxData)
           && (header.length == 0 || (result && _serial.readBytes(result, header.length) == header.length))
           && (_serial.readBytes((uint8_t *)&crc, sizeof(crc)) == sizeof(crc))
           && (_serial.readBytes(&stop, sizeof(stop)) == sizeof(stop))
@@ -133,7 +137,7 @@ uint16_t JbdBms::genResponseCrc( response_header_t &header, uint8_t *data ) {
 uint16_t JbdBms::genCrc( uint8_t byte, uint8_t len, uint8_t *data ) {
     uint16_t crc = 0;
 
-    if( len < 31 && (len == 0 || data)) {
+    if( len <= maxData && (len == 0 || data)) {
         crc -= byte;
         crc -= len;
         while( len-- ) {
