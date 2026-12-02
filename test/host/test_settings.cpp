@@ -30,9 +30,16 @@ struct FakeBms {
     int exitDrops = 0;
     bool needPassword = false;
     bool passwordOk = false;
-    std::map<uint8_t, std::vector<uint8_t>> regs;
+    std::map<uint8_t, std::vector<uint8_t>> regs;      // EEPROM
+    std::map<uint8_t, std::vector<uint8_t>> pending;   // RAM changes of the factory session, saved with 0x2828
     std::vector<uint8_t> statusReply;     // reply to 0x03 (oversize test)
     std::vector<uint8_t> log;             // registers written, in order
+    std::vector<uint8_t> settingsWrites;  // settings registers written (not 0/1/6)
+    int saves = 0;                        // exits with 0x2828
+    int failWriteReg = -1;                // answer 0x80 to writes of this register
+    int corruptWriteReg = -1;             // store another value than written (a flaky EEPROM)
+    int dropSaveReplies = 0;              // swallow this many replies to the saving exit (it is saved anyway)
+    bool failFinalEnter = false;          // refuse to enter factory mode the 2nd time (the verification session)
 
     FakeBms() {
         auto u16 = [&](uint8_t r, uint16_t v) { regs[r] = { (uint8_t)(v >> 8), (uint8_t)v }; };
@@ -62,14 +69,26 @@ struct FakeBms {
             if (reg == 0x06) { passwordOk = (len == 7 && data[0] == 6 && data[1] == 'a'); reply(reg, passwordOk ? 0 : 0x80, {}); return; }
             if (reg == 0x00) {
                 if (needPassword && !passwordOk) return reply(reg, 0x80, {});
-                factory = len == 2 && data[0] == 0x56 && data[1] == 0x78; enters++; return reply(reg, factory ? 0 : 0x80, {});
+                enters++;
+                if (failFinalEnter && enters >= 2) return reply(reg, 0x80, {});
+                factory = len == 2 && data[0] == 0x56 && data[1] == 0x78; pending.clear(); return reply(reg, factory ? 0 : 0x80, {});
             }
             if (reg == 0x01) {
                 exits++;
                 if (dropExitReplies && exitDrops++ < 2) { factory = false; return; }   // done, but the answer is lost
-                bool save = len == 2 && data[0] == 0x28;
-                CHECK(!save);                       // the library must never ask for a save
+                bool save = len == 2 && data[0] == 0x28 && data[1] == 0x28;
+                if (save) {
+                    saves++;
+                    for (auto &kv : pending) regs[kv.first] = kv.second;
+                    if (dropSaveReplies > 0) { dropSaveReplies--; pending.clear(); factory = false; return; }
+                }
+                pending.clear();
                 factory = false; return reply(reg, 0, {});
+            }
+            if (factory && regs.count(reg) && len == 2 && (int)reg != failWriteReg) {
+                settingsWrites.push_back(reg);
+                pending[reg] = ((int)reg == corruptWriteReg) ? std::vector<uint8_t>{ data[0], (uint8_t)(data[1] ^ 1) } : data;
+                return reply(reg, 0, {});
             }
             return reply(reg, 0x80, {});
         }
@@ -77,9 +96,23 @@ struct FakeBms {
         auto it = regs.find(reg);
         if (it == regs.end() || !factory) return reply(reg, 0x80, {});
         if (failReadsFrom >= 0 && settingsReads++ >= failReadsFrom) return reply(reg, 0x80, {});
-        reply(reg, 0, it->second);
+        auto p = pending.find(reg);
+        reply(reg, 0, p != pending.end() ? p->second : it->second);
     }
 };
+
+// Edit callbacks for setSettings()
+struct Edit { uint16_t cellUvp = 0, cellUvpRelease = 0; int delay = -1; bool touchCells = false; bool abort = false; int calls = 0; };
+static bool edit(const JbdBms::Settings_t &cur, JbdBms::Settings_t &want, void *ctx) {
+    Edit *e = (Edit *)ctx; e->calls++;
+    (void)cur;
+    if (e->abort) return false;
+    if (e->cellUvp) want.cellUvp = e->cellUvp;
+    if (e->cellUvpRelease) want.cellUvpRelease = e->cellUvpRelease;
+    if (e->delay >= 0) want.cellUvpDelay = (uint8_t)e->delay;
+    if (e->touchCells) want.cells = 8;
+    return true;
+}
 
 int main() {
     // 1. all settings, factory mode left again, nothing saved
@@ -87,7 +120,7 @@ int main() {
         FakeBms b; JbdBms bms(b.s);
         JbdBms::Settings_t st;
         CHECK(bms.getSettings(st));
-        CHECK(!b.factory && !bms.inFactory() && b.enters == 1 && b.exits == 1);
+        CHECK(!b.factory && !bms.inFactory() && b.enters == 1 && b.exits == 1 && b.saves == 0 && b.settingsWrites.empty());
         CHECK(st.cellUvp == 2500 && st.cellUvpRelease == 2700 && st.packUvp == 900 && st.packUvpRelease == 1000);
         CHECK(st.cellOvp == 3700 && st.cellOvpRelease == 3500 && st.cellUvpHigh == 2300);
         CHECK(st.cellUvpDelay == 2 && st.cellOvpDelay == 3 && st.packUvpDelay == 4 && st.packOvpDelay == 5);
@@ -149,6 +182,85 @@ int main() {
         b.factory = true;
         CHECK(bms.readRegister(0x26, d, sizeof(d), &n) && n == 2 && d[0] == 0x09 && d[1] == 0xc4);
         printf("6 oversize ok\n");
+    }
+
+    // 7. change two protection levels: only these two registers are written, saved once, read back fresh
+    {
+        FakeBms b; JbdBms bms(b.s); Edit e; e.cellUvp = 2950; e.cellUvpRelease = 3200;
+        JbdBms::Settings_t res;
+        CHECK(bms.setSettings(edit, &e, &res) == JbdBms::SET_OK);
+        CHECK(b.settingsWrites.size() == 2 && b.settingsWrites[0] == 0x26 && b.settingsWrites[1] == 0x27);
+        CHECK(b.saves == 1 && !b.factory && !bms.inFactory());
+        CHECK(b.regs[0x26][0] == 0x0b && b.regs[0x26][1] == 0x86);        // 2950 = 0x0b86 stored in the EEPROM
+        CHECK(res.cellUvp == 2950 && res.cellUvpRelease == 3200 && res.cellUvpHigh == 2300 && res.packUvp == 900);
+        CHECK(b.enters == 2);                                              // edit session and verification session
+        printf("7 set two levels ok\n");
+    }
+    // 8. a byte register: both bytes are written, the neighbour keeps its value
+    {
+        FakeBms b; JbdBms bms(b.s); Edit e; e.delay = 5;
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_OK);
+        CHECK(b.settingsWrites.size() == 1 && b.settingsWrites[0] == 0x3d);
+        CHECK(b.regs[0x3d][0] == 5 && b.regs[0x3d][1] == 3);               // cellOvpDelay (3) untouched
+        printf("8 byte register ok\n");
+    }
+    // 9. nothing to change: no write, no save, factory mode left
+    {
+        FakeBms b; JbdBms bms(b.s); Edit e; e.cellUvp = 2500;               // same as now
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_NOCHANGE);
+        CHECK(b.settingsWrites.empty() && b.saves == 0 && !b.factory && b.exits == 1);
+        printf("9 no change ok\n");
+    }
+    // 10. the edit says no
+    {
+        FakeBms b; JbdBms bms(b.s); Edit e; e.abort = true;
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_ABORTED && e.calls == 1);
+        CHECK(b.settingsWrites.empty() && b.saves == 0 && !b.factory);
+        CHECK(bms.setSettings(NULL, NULL) == JbdBms::SET_ABORTED);          // no callback: nothing happens
+        printf("10 abort ok\n");
+    }
+    // 11. a register that is not a protection limit: refused before anything is written, even with a good change in it
+    {
+        FakeBms b; JbdBms bms(b.s); Edit e; e.cellUvp = 2950; e.touchCells = true;
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_REFUSED);
+        CHECK(b.settingsWrites.empty() && b.saves == 0 && !b.factory);
+        CHECK(b.regs[0x26][0] == 0x09 && b.regs[0x2f][1] == 4);
+        printf("11 refused ok\n");
+    }
+    // 12. the BMS rejects the second write: nothing saved, factory mode left, EEPROM unchanged
+    {
+        FakeBms b; b.failWriteReg = 0x27; JbdBms bms(b.s); Edit e; e.cellUvp = 2950; e.cellUvpRelease = 3200;
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_IO_ERROR);
+        CHECK(b.saves == 0 && !b.factory && b.regs[0x26][0] == 0x09 && b.regs[0x27][0] == 0x0a);
+        printf("12 write error ok\n");
+    }
+    // 13. a register reads back different from what was written: nothing saved
+    {
+        FakeBms b; b.corruptWriteReg = 0x26; JbdBms bms(b.s); Edit e; e.cellUvp = 2950;
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_VERIFY_ERROR);
+        CHECK(b.saves == 0 && !b.factory && b.regs[0x26][0] == 0x09 && b.regs[0x26][1] == 0xc4);
+        printf("13 verify error ok\n");
+    }
+    // 14. lost answers to the saving exit: saved anyway, the fresh read confirms it
+    {
+        FakeBms b; b.dropSaveReplies = 1; JbdBms bms(b.s); Edit e; e.cellUvp = 2950;
+        JbdBms::Settings_t res;
+        CHECK(bms.setSettings(edit, &e, &res) == JbdBms::SET_OK);
+        CHECK(res.cellUvp == 2950 && !b.factory && b.saves >= 1);
+        printf("14 lost save answer ok (%d saves)\n", b.saves);
+    }
+    // 15. the verification session cannot be entered: saved but not confirmed is an error, never a silent ok
+    {
+        FakeBms b; b.failFinalEnter = true; JbdBms bms(b.s); Edit e; e.cellUvp = 2950;
+        CHECK(bms.setSettings(edit, &e) == JbdBms::SET_IO_ERROR);
+        CHECK(!b.factory);
+        printf("15 unconfirmed save ok\n");
+    }
+    // 16. outside factory mode a settings write fails like on the device
+    {
+        FakeBms b; JbdBms bms(b.s);
+        CHECK(!bms.writeRegister(0x26, 0x0b, 0x86) && b.regs[0x26][0] == 0x09);
+        printf("16 write outside factory ok\n");
     }
     printf(failures ? "FAILURES: %d\n" : "ALL OK\n", failures);
     return failures != 0;

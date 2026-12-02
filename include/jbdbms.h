@@ -9,6 +9,7 @@ The device understands 3 read commands and one write command:
 2) Read cell voltages (2 bytes for millivolts of each cell)
 3) Read ascii hardware id (type or serial?)
 4) Write status of charge and discharge mosfets on or off
+In "factory mode" it also reads and writes its EEPROM settings (registers, see getSettings(), setSettings())
 
 Commands sent to the device look like this:
 1st byte of each frame is always 0xdd
@@ -87,6 +88,16 @@ public:
         ERR = 0x80
     } returncode_t;
 
+    // Result of setSettings()
+    typedef enum setresult {
+        SET_OK,            // changed, saved and read back from a fresh factory session
+        SET_NOCHANGE,      // the edit changed nothing: nothing written
+        SET_ABORTED,       // the edit callback said no: nothing written
+        SET_REFUSED,       // the edit touched a register that is not writable here: nothing written
+        SET_IO_ERROR,      // a command failed: nothing saved (unless the final read failed: then unknown)
+        SET_VERIFY_ERROR   // a register did not read back as written: nothing saved (or, after the save, saved wrong)
+    } setresult_t;
+
     typedef struct temperature {
         uint8_t hi, lo;  // big endian uint16_t starting at odd address 
     } temperature_t;
@@ -117,7 +128,7 @@ public:
         char id[32];  // max 31 chars + EOS (not sent)
     } Hardware_t;
 
-    // Settings stored in the BMS EEPROM (read only, see getSettings()). Registers as documented by
+    // Settings stored in the BMS EEPROM (see getSettings() and setSettings()). Registers as documented by
     // https://gitlab.com/bms-tools/bms-tools (JBD_REGISTER_MAP.md), not by Jiabaida itself.
     // Raw device units, so nothing is lost: 10 mV for pack voltages, mV for cell voltages,
     // 10 mA for currents, 0.1 K for temperatures (2731 = 0 °C), seconds for delays.
@@ -197,18 +208,29 @@ public:
     bool setMosfetStatus( mosfet_t status );
 
 
-    // Settings. The BMS only answers register reads of its EEPROM settings in "factory mode".
-    // getSettings() enters it, reads all registers and leaves it again, without saving anything:
-    // there is deliberately no way to write settings here. It takes a few seconds, and the
-    // protection of the BMS while in factory mode is not documented, so call it on request only,
-    // not periodically. password: 6 bytes, only needed if one was set in the BMS (default: none).
-    // Return true if all registers were read.
+    // Settings. The BMS only answers register reads and writes of its EEPROM settings in "factory mode".
+    // getSettings() enters it, reads all registers and leaves it again, without saving anything.
+    // It takes a few seconds, and the protection of the BMS while in factory mode is not documented,
+    // so call it on request only, not periodically. password: 6 bytes, only needed if one was set in
+    // the BMS (default: none). Return true if all registers were read.
 
     bool enterFactory( const uint8_t *password = NULL );
-    bool exitFactory();                      // leave factory mode without saving
+    bool exitFactory( bool save = false );   // leave factory mode, save = false discards what was written
     bool inFactory() const { return _factory; }
     bool readRegister( uint8_t reg, uint8_t *data, size_t size, size_t *length = NULL );  // factory mode only
+    bool writeRegister( uint8_t reg, uint8_t hi, uint8_t lo );   // factory mode only, RAM until saved
     bool getSettings( Settings_t &data, const uint8_t *password = NULL );
+
+    // Change settings, safely: one factory session reads everything (current), calls edit(current, wanted, ctx)
+    // with wanted = a copy of current, and writes only the registers where wanted differs. Only the protection
+    // registers (voltages, delays, current and temperature limits) are writable: a change in any other
+    // (capacity, state of charge table, balancer, shunt, NTC and cell configuration) gives SET_REFUSED
+    // before anything is written. Every written register is read back; on any error the session is left
+    // WITHOUT saving, so the EEPROM keeps its old values. Only if all read back correctly the settings are saved
+    // (0x2828) and read again from a fresh factory session; result (optional) gets those values.
+    // Takes several seconds (about 3 reads of all registers). The ranges of the values are the callback's job.
+    typedef bool (*SettingsEdit)( const Settings_t &current, Settings_t &wanted, void *ctx );
+    setresult_t setSettings( SettingsEdit edit, void *ctx, Settings_t *result = NULL, const uint8_t *password = NULL );
 
 
     // Static helper functions
@@ -241,6 +263,8 @@ private:
     uint16_t genCrc( uint8_t byte, uint8_t len, uint8_t *data );
     bool isValid( response_header_t &header, uint8_t *data, uint16_t crc );
     bool prepareCmd( request_header_t &header, uint8_t *command, uint16_t &crc );
+    bool readAll( Settings_t &data );          // all settings registers, factory mode must be on
+    bool leaveFactory( bool save );            // exitFactory() until the BMS confirmed, at most 3 times
 
     Stream &_serial;
     uint8_t _delay;

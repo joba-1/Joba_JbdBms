@@ -6,9 +6,17 @@ Talk to a Jiabaida Battery Management System over RS485. Tested with an ESP32 an
 * `getSettings()` reads the protection thresholds, delays and capacity table from the BMS EEPROM
   (cell/pack under and over voltage with release levels, current and temperature limits, balancer).
   The BMS only answers in "factory mode", so the call enters it, reads about 40 registers (a few
-  seconds) and leaves it again without saving. There is no write function on purpose. The BMS may not
-  protect the pack while in factory mode: call it on request, not periodically. Register map from
+  seconds) and leaves it again without saving. The BMS may not protect the pack while in factory mode:
+  call it on request, not periodically. Register map from
   https://gitlab.com/bms-tools/bms-tools (MIT). Tested against a simulated BMS only (test/host), not yet on hardware.
+* `setSettings(edit, ctx, &result)` (2.3) changes protection limits safely: one factory session reads everything,
+  your `edit` callback changes a copy, only the registers that differ are written (voltages, delays, current and
+  temperature limits only: capacity, state of charge table, balancer, shunt, NTC and cell configuration give
+  `SET_REFUSED` before anything is written), every written register is read back, and only then the settings are
+  saved (0x2828) and read again from a fresh session. On any error the session is left without saving.
+  Value ranges are up to the callback. The save command `0x2828` and the RAM semantics of register writes are
+  taken from the bms-tools register map and not yet proven on hardware: first use it with unchanged values
+  (`SET_NOCHANGE`) and check with `getSettings()` after a BMS reset.
 * `execute()` takes the size of the result buffer; a longer reply is dropped, never written past it.
 * See usage in examples/ directory
     * Hello: print battery voltage to demonstrate JbdBms usage

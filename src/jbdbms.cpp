@@ -137,6 +137,76 @@ bool JbdBms::setMosfetStatus( mosfet_t status ) {
 
 // Settings (factory mode)
 
+// One 16 bit big endian value, or two bytes, per register. writable: protection limits only. Capacity, state of
+// charge table, balancer, shunt, NTC and cell configuration are read-only here: a wrong value there does not
+// protect the pack, it blinds the BMS.
+static_assert(sizeof(JbdBms::Settings_t) < 256, "Reg.offset is a byte");
+
+namespace {
+enum kind_t { U16, BYTES };
+struct Reg { uint8_t reg; uint8_t kind; uint8_t writable; uint8_t offset; };
+#define REG(r, k, w, f) { r, k, w, (uint8_t)offsetof(JbdBms::Settings_t, f) }
+const Reg regTable[] = {
+    REG(0x10, U16,   0, designCapacity),
+    REG(0x11, U16,   0, cycleCapacity),
+    REG(0x12, U16,   0, cellVoltage100),
+    REG(0x32, U16,   0, cellVoltage80),
+    REG(0x33, U16,   0, cellVoltage60),
+    REG(0x34, U16,   0, cellVoltage40),
+    REG(0x35, U16,   0, cellVoltage20),
+    REG(0x13, U16,   0, cellVoltage0),
+    REG(0x14, U16,   0, selfDischarge),
+    REG(0x20, U16,   1, packOvp),
+    REG(0x21, U16,   1, packOvpRelease),
+    REG(0x22, U16,   1, packUvp),
+    REG(0x23, U16,   1, packUvpRelease),
+    REG(0x24, U16,   1, cellOvp),
+    REG(0x25, U16,   1, cellOvpRelease),
+    REG(0x26, U16,   1, cellUvp),
+    REG(0x27, U16,   1, cellUvpRelease),
+    REG(0x36, U16,   1, cellOvpHigh),
+    REG(0x37, U16,   1, cellUvpHigh),
+    REG(0x3d, BYTES, 1, cellUvpDelay),        // cellUvpDelay, cellOvpDelay
+    REG(0x3c, BYTES, 1, packUvpDelay),        // packUvpDelay, packOvpDelay
+    REG(0x39, BYTES, 1, highDelays),          // highDelays, shortCircuitRelease
+    REG(0x28, U16,   1, chargeOcp),
+    REG(0x29, U16,   1, dischargeOcp),
+    REG(0x3e, BYTES, 1, chargeOcpDelay),      // chargeOcpDelay, chargeOcpRelease
+    REG(0x3f, BYTES, 1, dischargeOcpDelay),   // dischargeOcpDelay, dischargeOcpRelease
+    REG(0x18, U16,   1, chargeOvertemp),
+    REG(0x19, U16,   1, chargeOvertempRelease),
+    REG(0x1a, U16,   1, chargeUndertemp),
+    REG(0x1b, U16,   1, chargeUndertempRelease),
+    REG(0x1c, U16,   1, dischargeOvertemp),
+    REG(0x1d, U16,   1, dischargeOvertempRelease),
+    REG(0x1e, U16,   1, dischargeUndertemp),
+    REG(0x1f, U16,   1, dischargeUndertempRelease),
+    REG(0x2a, U16,   0, balanceStart),
+    REG(0x2b, U16,   0, balanceWindow),
+    REG(0x2c, U16,   0, shuntResistance),
+    REG(0x2d, U16,   0, functionConfig),
+    REG(0x2e, U16,   0, ntcConfig),
+    REG(0x2f, U16,   0, cells),
+};
+#undef REG
+const size_t regCount = sizeof(regTable) / sizeof(*regTable);
+
+// The two bytes the BMS stores for a register, as they travel on the bus (big endian for 16 bit values)
+void regBytes( const Reg &r, const JbdBms::Settings_t &data, uint8_t out[2] ) {
+    const uint8_t *src = (const uint8_t *)&data + r.offset;
+    if( r.kind == U16 ) {
+        uint16_t value;
+        memcpy(&value, src, sizeof(value));
+        out[0] = value >> 8;
+        out[1] = value & 0xff;
+    }
+    else {
+        out[0] = src[0];
+        out[1] = src[1];
+    }
+}
+}  // namespace
+
 bool JbdBms::enterFactory( const uint8_t *password ) {
     if( password ) {
         uint8_t pw[7] = { 6 };  // length byte first, like a string register
@@ -152,14 +222,27 @@ bool JbdBms::enterFactory( const uint8_t *password ) {
     return _factory;
 }
 
-bool JbdBms::exitFactory() {
-    uint8_t zero[] = { 0, 0 };  // 0x2828 would write the settings to the EEPROM: never done here
-    request_header_t header = { 0, WRITE, EXIT_FACTORY, sizeof(zero) };
-    bool rc = execute(header, zero, 0);
+bool JbdBms::exitFactory( bool save ) {
+    uint8_t arg[] = { 0, 0 };  // 0x0000 leaves without saving
+    if( save ) {
+        arg[0] = arg[1] = 0x28;  // 0x2828 writes the settings to the EEPROM: only setSettings() does that
+    }
+    request_header_t header = { 0, WRITE, EXIT_FACTORY, sizeof(arg) };
+    bool rc = execute(header, arg, 0);
     if( rc ) {
         _factory = false;
     }
     return rc;
+}
+
+bool JbdBms::leaveFactory( bool save ) {
+    // maybe only the answer to a command was lost: ask again
+    for( int attempt = 0; attempt < 3; attempt++ ) {
+        if( exitFactory(save) ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool JbdBms::readRegister( uint8_t reg, uint8_t *data, size_t size, size_t *length ) {
@@ -172,77 +255,123 @@ bool JbdBms::readRegister( uint8_t reg, uint8_t *data, size_t size, size_t *leng
     return rc;
 }
 
-bool JbdBms::getSettings( Settings_t &data, const uint8_t *password ) {
-    // one 16 bit big endian value, or two bytes, per register
-    enum kind_t { U16, BYTES };
-    static const struct { uint8_t reg; uint8_t kind; uint8_t offset; } table[] = {
-        { 0x10, U16, offsetof(Settings_t, designCapacity) },
-        { 0x11, U16, offsetof(Settings_t, cycleCapacity) },
-        { 0x12, U16, offsetof(Settings_t, cellVoltage100) },
-        { 0x32, U16, offsetof(Settings_t, cellVoltage80) },
-        { 0x33, U16, offsetof(Settings_t, cellVoltage60) },
-        { 0x34, U16, offsetof(Settings_t, cellVoltage40) },
-        { 0x35, U16, offsetof(Settings_t, cellVoltage20) },
-        { 0x13, U16, offsetof(Settings_t, cellVoltage0) },
-        { 0x14, U16, offsetof(Settings_t, selfDischarge) },
-        { 0x20, U16, offsetof(Settings_t, packOvp) },
-        { 0x21, U16, offsetof(Settings_t, packOvpRelease) },
-        { 0x22, U16, offsetof(Settings_t, packUvp) },
-        { 0x23, U16, offsetof(Settings_t, packUvpRelease) },
-        { 0x24, U16, offsetof(Settings_t, cellOvp) },
-        { 0x25, U16, offsetof(Settings_t, cellOvpRelease) },
-        { 0x26, U16, offsetof(Settings_t, cellUvp) },
-        { 0x27, U16, offsetof(Settings_t, cellUvpRelease) },
-        { 0x36, U16, offsetof(Settings_t, cellOvpHigh) },
-        { 0x37, U16, offsetof(Settings_t, cellUvpHigh) },
-        { 0x3d, BYTES, offsetof(Settings_t, cellUvpDelay) },
-        { 0x3c, BYTES, offsetof(Settings_t, packUvpDelay) },
-        { 0x39, BYTES, offsetof(Settings_t, highDelays) },
-        { 0x28, U16, offsetof(Settings_t, chargeOcp) },
-        { 0x29, U16, offsetof(Settings_t, dischargeOcp) },
-        { 0x3e, BYTES, offsetof(Settings_t, chargeOcpDelay) },
-        { 0x3f, BYTES, offsetof(Settings_t, dischargeOcpDelay) },
-        { 0x18, U16, offsetof(Settings_t, chargeOvertemp) },
-        { 0x19, U16, offsetof(Settings_t, chargeOvertempRelease) },
-        { 0x1a, U16, offsetof(Settings_t, chargeUndertemp) },
-        { 0x1b, U16, offsetof(Settings_t, chargeUndertempRelease) },
-        { 0x1c, U16, offsetof(Settings_t, dischargeOvertemp) },
-        { 0x1d, U16, offsetof(Settings_t, dischargeOvertempRelease) },
-        { 0x1e, U16, offsetof(Settings_t, dischargeUndertemp) },
-        { 0x1f, U16, offsetof(Settings_t, dischargeUndertempRelease) },
-        { 0x2a, U16, offsetof(Settings_t, balanceStart) },
-        { 0x2b, U16, offsetof(Settings_t, balanceWindow) },
-        { 0x2c, U16, offsetof(Settings_t, shuntResistance) },
-        { 0x2d, U16, offsetof(Settings_t, functionConfig) },
-        { 0x2e, U16, offsetof(Settings_t, ntcConfig) },
-        { 0x2f, U16, offsetof(Settings_t, cells) },
-    };
+bool JbdBms::writeRegister( uint8_t reg, uint8_t hi, uint8_t lo ) {
+    uint8_t value[] = { hi, lo };
+    request_header_t header = { 0, WRITE, reg, sizeof(value) };
+    return execute(header, value, 0);
+}
 
+bool JbdBms::readAll( Settings_t &data ) {
     memset(&data, 0, sizeof(data));
-    bool rc = enterFactory(password);
-    for( size_t i = 0; rc && i < sizeof(table) / sizeof(*table); i++ ) {
+    for( size_t i = 0; i < regCount; i++ ) {
         uint8_t reply[maxData];
         size_t length = 0;
-        rc = readRegister(table[i].reg, reply, sizeof(reply), &length) && length == 2;
-        if( rc ) {
-            uint8_t *dst = (uint8_t *)&data + table[i].offset;
-            if( table[i].kind == U16 ) {
-                uint16_t value = (uint16_t)reply[0] << 8 | reply[1];
-                memcpy(dst, &value, sizeof(value));
+        if( !readRegister(regTable[i].reg, reply, sizeof(reply), &length) || length != 2 ) {
+            return false;
+        }
+        uint8_t *dst = (uint8_t *)&data + regTable[i].offset;
+        if( regTable[i].kind == U16 ) {
+            uint16_t value = (uint16_t)reply[0] << 8 | reply[1];
+            memcpy(dst, &value, sizeof(value));
+        }
+        else {
+            dst[0] = reply[0];
+            dst[1] = reply[1];
+        }
+    }
+    return true;
+}
+
+bool JbdBms::getSettings( Settings_t &data, const uint8_t *password ) {
+    bool rc = enterFactory(password) && readAll(data);
+    // always leave factory mode, also after errors (maybe only the answer to the enter command was lost)
+    bool left = leaveFactory(false);
+    return rc && left;
+}
+
+JbdBms::setresult_t JbdBms::setSettings( SettingsEdit edit, void *ctx, Settings_t *result, const uint8_t *password ) {
+    Settings_t current, wanted;
+    uint8_t changed[regCount];   // indexes into regTable
+    size_t nChanged = 0;
+
+    // 1. read everything, ask for the change, decide what to write. Nothing is written before the checks pass.
+    if( !enterFactory(password) ) {
+        leaveFactory(false);
+        return SET_IO_ERROR;
+    }
+    if( !readAll(current) ) {
+        leaveFactory(false);
+        return SET_IO_ERROR;
+    }
+    wanted = current;
+    if( !edit || !edit(current, wanted, ctx) ) {
+        leaveFactory(false);
+        return SET_ABORTED;
+    }
+    for( size_t i = 0; i < regCount; i++ ) {
+        uint8_t a[2], b[2];
+        regBytes(regTable[i], current, a);
+        regBytes(regTable[i], wanted, b);
+        if( memcmp(a, b, sizeof(a)) ) {
+            if( !regTable[i].writable ) {
+                leaveFactory(false);
+                return SET_REFUSED;
             }
-            else {
-                dst[0] = reply[0];
-                dst[1] = reply[1];
-            }
+            changed[nChanged++] = (uint8_t)i;
+        }
+    }
+    if( !nChanged ) {
+        leaveFactory(false);
+        return SET_NOCHANGE;
+    }
+
+    // 2. write and read back, still in RAM
+    for( size_t n = 0; n < nChanged; n++ ) {
+        const Reg &r = regTable[changed[n]];
+        uint8_t want[2];
+        regBytes(r, wanted, want);
+        if( !writeRegister(r.reg, want[0], want[1]) ) {
+            leaveFactory(false);
+            return SET_IO_ERROR;
+        }
+    }
+    for( size_t n = 0; n < nChanged; n++ ) {
+        const Reg &r = regTable[changed[n]];
+        uint8_t want[2], got[maxData];
+        size_t length = 0;
+        regBytes(r, wanted, want);
+        if( !readRegister(r.reg, got, sizeof(got), &length) || length != 2 ) {
+            leaveFactory(false);
+            return SET_IO_ERROR;
+        }
+        if( memcmp(want, got, sizeof(want)) ) {
+            leaveFactory(false);
+            return SET_VERIFY_ERROR;
         }
     }
 
-    // always leave factory mode, also after errors (maybe only the answer to the enter command was lost)
-    bool left = false;
-    for( int attempt = 0; attempt < 3 && !left; attempt++ ) {
-        left = exitFactory();
+    // 3. save, then look again from a fresh factory session. Whatever the answer to the save was, the fresh
+    // read decides; "ok" needs both: the BMS confirmed the save and the values read back as wanted.
+    bool saved = leaveFactory(true);
+    Settings_t after;
+    bool read = enterFactory(password) && readAll(after);
+    leaveFactory(false);
+    if( !read ) {
+        return SET_IO_ERROR;   // maybe saved, not confirmed
     }
-    return rc && left;
+    if( result ) {
+        *result = after;
+    }
+    for( size_t n = 0; n < nChanged; n++ ) {
+        const Reg &r = regTable[changed[n]];
+        uint8_t want[2], got[2];
+        regBytes(r, wanted, want);
+        regBytes(r, after, got);
+        if( memcmp(want, got, sizeof(want)) ) {
+            return saved ? SET_VERIFY_ERROR : SET_IO_ERROR;
+        }
+    }
+    return saved ? SET_OK : SET_IO_ERROR;   // not confirmed: the values look right, but may only be in RAM
 }
 
 
